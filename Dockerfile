@@ -1,12 +1,21 @@
-FROM mcr.microsoft.com/playwright/python:v1.42.0-jammy
+FROM mcr.microsoft.com/playwright/python:v1.60.0-noble
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip uninstall -y playwright && \
-    pip install --no-cache-dir -r requirements.txt && \
-    playwright install chromium
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HOME=/model-cache
 
-COPY . .
+COPY requirements.txt ./
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml README.md ./
+COPY huge_rag ./huge_rag
+COPY migrations ./migrations
+COPY benchmarks ./benchmarks
+COPY scraper.py streamlit_app.py ./
+
+RUN pip install --no-cache-dir --no-deps -e .
 
 CMD ["python", "scraper.py"]

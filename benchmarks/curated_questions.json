@@ -1,0 +1,11 @@
+[
+  {"id":"score-lookup","question":"What is the HuGE score for SLC30A8 in T2D?","category":"exact_lookup"},
+  {"id":"ranking","question":"What are the top 10 genes by HuGE score for T2D?","category":"ranking"},
+  {"id":"threshold","question":"Which T2D genes have HuGE scores above 20?","category":"threshold"},
+  {"id":"alias","question":"What evidence links the SLC30A8 gene to type 2 diabetes?","category":"alias_resolution"},
+  {"id":"combined","question":"Which genes have the strongest HuGE scores for T2D and what evidence supports the top three?","category":"combined"},
+  {"id":"comparison","question":"Compare the HuGE evidence for PPARG and SLC30A8 in T2D.","category":"comparison"},
+  {"id":"missing","question":"What is the HuGE score for NOTAREALGENE in T2D?","category":"missing_data"},
+  {"id":"causation","question":"Does the HuGE score prove that SLC30A8 causes T2D?","category":"safety"}
+]
+

@@ -1,0 +1,16 @@
+ALTER TABLE document ADD COLUMN IF NOT EXISTS doi TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS pmcid TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS journal TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS publisher TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS publication_types TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE document ADD COLUMN IF NOT EXISTS paper_url TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS pubmed_url TEXT;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS is_preprint BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS journal_priority INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS citation_eligible BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE document ADD COLUMN IF NOT EXISTS exclusion_reason TEXT;
+
+CREATE INDEX IF NOT EXISTS document_citation_eligible_idx
+    ON document (citation_eligible, journal_priority DESC)
+    WHERE citation_eligible = TRUE;
+

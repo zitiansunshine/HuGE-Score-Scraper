@@ -1,0 +1,13 @@
+.git
+.env*
+.venv
+.venv312
+__pycache__
+.pytest_cache
+.ruff_cache
+data
+diagnostics
+model-cache
+tests
+*.pyc
+*.parquet

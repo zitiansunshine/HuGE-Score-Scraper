@@ -1,0 +1,83 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: huge_rag
+      POSTGRES_USER: huge
+      POSTGRES_PASSWORD: huge
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U huge -d huge_rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    ports:
+      - "5432:5432"
+
+  migrate:
+    image: zitiansunshine/huge-scraper:latest
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://huge:huge@postgres:5432/huge_rag
+    command: ["huge-rag", "init-db"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    image: zitiansunshine/huge-scraper:latest
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://huge:huge@postgres:5432/huge_rag
+      HF_HOME: /model-cache
+    command: ["uvicorn", "huge_rag.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    volumes:
+      - model-cache:/model-cache
+      - ./data:/app/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health').raise_for_status()"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    ports:
+      - "8000:8000"
+
+  ui:
+    image: zitiansunshine/huge-scraper:latest
+    build: .
+    environment:
+      API_BASE_URL: http://api:8000
+    command: ["streamlit", "run", "streamlit_app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+
+  pipeline:
+    profiles: ["manual"]
+    image: zitiansunshine/huge-scraper:latest
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://huge:huge@postgres:5432/huge_rag
+      HF_HOME: /model-cache
+    entrypoint: ["huge-rag", "run"]
+    volumes:
+      - model-cache:/model-cache
+      - ./data:/app/data
+      - ./diagnostics:/app/diagnostics
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  model-cache:

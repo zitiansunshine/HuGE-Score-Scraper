@@ -1,10 +1,31 @@
-# HuGE Score Hybrid-RAG Research Platform
+# HuGE Score Scraper with Hybrid RAG and LLM Integration
 
-This repository extends the original Docker-based HuGE score scraper into a provenance-aware
-research application. It combines exact Human Genetic Evidence scores from the Common Metabolic
-Diseases Knowledge Portal with CMDKP sections and PubMed abstracts. Scores are queried
-deterministically from PostgreSQL; MedCPT retrieves and reranks explanatory evidence; an
-Anthropic Messages API or OpenAI-compatible endpoint produces cited answers.
+This is a Docker-based scraper for extracting **Human Genetic Evidence scores** from the
+[Common Metabolic Diseases Knowledge Portal (hugeamp.org)](https://hugeamp.org/).
+
+It is designed for **HPC workflows**, allowing users to run large-scale jobs and retrieve scores
+for **thousands of genes in parallel** using the provided sample `.sh` script.
+
+For each gene-trait pair, the output is a simple table with three columns:
+
+- `gene_name`
+- `trait`
+- `score`
+
+Pull the image with:
+
+```bash
+docker pull zitiansunshine/huge-scraper:latest
+```
+
+The project also supports an optional hybrid retrieval-augmented generation (RAG) workflow. This
+workflow combines exact HuGE scores with CMDKP context and eligible PubMed papers. Local MedCPT
+models retrieve and rerank evidence. An Anthropic API or another OpenAI-compatible LLM endpoint
+then produces a cited research summary.
+
+The original score-only Docker and HPC workflows remain supported. Users who need only HuGE scores
+do not need PubMed retrieval, MedCPT models, or an LLM API key. The full RAG workflow is available
+from the source in this repository and can be built locally with Docker Compose.
 
 > **Research use only.** This software is not intended for clinical diagnosis, treatment selection,
 > or other clinical decision support.
@@ -350,26 +371,3 @@ ruff check .
 Tests use recorded PubMed fixtures and mock model responses; normal CI does not contact CMDKP,
 PubMed, or a model API. `huge-rag evaluate benchmarks/curated_questions.json` validates the curated
 benchmark scaffold. A PostgreSQL integration test runs only when `TEST_DATABASE_URL` is provided.
-
-## Data and citation policy
-
-PubMed indexed summaries are used as retrieval text. A PubMed record is eligible for generation
-only when it represents a paper and has a DOI or PubMed Central paper link. The final inline
-citation targets that paper link, not an abstract-only citation target. The response also returns
-the PMID and PubMed record link when available.
-
-The ingestion policy excludes MDPI and Frontiers records by known DOI prefixes, journal names, and
-publisher names. It also excludes abstracts, editorials, letters, comments, news, corrections, and
-retraction notices. Relevant records from Nature, Science, Cell, PNAS, Nucleic Acids Research,
-Genome Biology, Genome Medicine, and The American Journal of Human Genetics receive a ranking
-preference. Relevance still controls retrieval, so journal preference cannot make an unrelated
-paper eligible.
-
-Preprints remain eligible when they have a paper link. The prompt and link formatter require the
-inline label `preprint result`. CMDKP sections remain available as supplemental context, but the
-model cannot cite them as a paper or use them alone for a substantive biological claim.
-
-The software does not fetch restricted full text. Generated data, model caches, diagnostics, and
-credentials are excluded from version control and the Docker build context. No environment file or
-environment-file sample is published with the source. After migration 002, rerun PubMed ingestion
-and indexing so existing records receive the new publication metadata and eligibility fields.

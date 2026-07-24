@@ -6,7 +6,7 @@ network, background gene set, and confidence threshold.
 
 Deterministic code calculates score categories, edge counts, hypergeometric p-values, fold enrichment, and gene rankings.
 
-Hybrid retrieval-augmented generation (RAG) is used for evidence interpretation. It combines Cardiometabolic Disease Knowledge Portal (CMDKP) context with eligible PubMed papers. Local MedCPT models retrieve and rerank evidence for the gene-trait pairs and selected PPI edges. An Anthropic API or another OpenAI-compatible LLM endpoint then produces one cited research summary. The LLM does not calculate or change HuGE scores or PPI statistics.
+Hybrid retrieval-augmented generation (RAG) is used for evidence interpretation. It combines Cardiometabolic Disease Knowledge Portal (CMDKP) context with eligible PubMed papers. Local MedCPT models retrieve and rerank evidence for the gene-trait pairs and selected PPI edges. LangChain then retrieves literature evidence for the highest-ranked protein pairs that pass the user-defined confidence threshold. An Anthropic API or another OpenAI-compatible LLM endpoint then produces one cited research summary. The LLM does not calculate or change HuGE scores or PPI statistics.
 
 Pull the image with:
 
@@ -25,7 +25,7 @@ docker pull zitiansunshine/huge-scraper:latest
   `ncbi/MedCPT-Cross-Encoder` run locally.
 - FastAPI exposes question, score, and evidence endpoints.
 - Streamlit provides the researcher-facing interface.
-- LangChain coordinates HumanBase edge-to-literature retrieval when PPI analysis is selected.
+- LangChain retrieves literature evidence for the highest-ranked protein pairs that pass the user-defined confidence threshold.
 - Generation supports the native Anthropic Messages API and OpenAI-compatible chat completions.
 
 ## Pipeline workflow

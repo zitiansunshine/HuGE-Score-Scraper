@@ -20,13 +20,72 @@ st.write(
 )
 gene = st.text_input("Gene symbol(s)", placeholder="e.g. SLC30A8, PPARG")
 trait = st.text_input("Trait code(s)", placeholder="e.g. T2D, BMI")
+run_ppi = st.checkbox("Add HumanBase tissue-network and literature analysis")
+ppi_network_path = ""
+ppi_tissue = ""
+ppi_confidence_threshold = 0.17
+ppi_background_genes_path = ""
+ppi_max_edges = 20
+if run_ppi:
+    st.caption(
+        "Place the network under the local data/ directory. "
+        "Use its container path, such as data/networks/adipose.csv."
+    )
+    ppi_network_path = st.text_input(
+        "HumanBase network path",
+        placeholder="data/networks/adipose.csv",
+    )
+    ppi_tissue = st.text_input("Tissue", placeholder="adipose")
+    ppi_confidence_threshold = st.number_input(
+        "Confidence threshold",
+        min_value=0.0,
+        max_value=1.0,
+        value=0.17,
+        step=0.01,
+        help="An edge passes only when its confidence is greater than this value.",
+    )
+    ppi_background_genes_path = st.text_input(
+        "Background gene-list path",
+        placeholder="data/networks/background_genes.txt",
+        help="Required to reproduce the notebook's population-edge filtering.",
+    )
+    ppi_max_edges = st.number_input(
+        "Maximum edges for literature retrieval",
+        min_value=1,
+        max_value=100,
+        value=20,
+        step=1,
+    )
 
 if st.button(
     "Run analysis",
     type="primary",
-    disabled=not gene.strip() or not trait.strip(),
+    disabled=(
+        not gene.strip()
+        or not trait.strip()
+        or (
+            run_ppi
+            and (
+                not ppi_network_path.strip()
+                or not ppi_tissue.strip()
+                or not ppi_background_genes_path.strip()
+            )
+        )
+    ),
 ):
     payload = {"gene": gene.strip(), "trait": trait.strip()}
+    if run_ppi:
+        payload.update(
+            {
+                "ppi_network_path": ppi_network_path.strip(),
+                "ppi_tissue": ppi_tissue.strip(),
+                "ppi_confidence_threshold": ppi_confidence_threshold,
+                "ppi_background_genes_path": (
+                    ppi_background_genes_path.strip() or None
+                ),
+                "ppi_max_edges": int(ppi_max_edges),
+            }
+        )
     try:
         with st.spinner(
             "Scraping the score, retrieving papers, indexing evidence, and writing the answer..."
@@ -49,6 +108,9 @@ if st.button(
         if result.get("scores"):
             st.subheader("Exact HuGE scores")
             st.dataframe(result["scores"], use_container_width=True, hide_index=True)
+        if result.get("ppi_analysis"):
+            st.subheader("HumanBase functional interaction analysis")
+            st.json(result["ppi_analysis"])
         st.subheader("Sources")
         for citation in result.get("citations", []):
             status = " — preprint result" if citation.get("is_preprint") else ""
@@ -71,6 +133,7 @@ if st.button(
                     "data_access_date": result.get("data_access_date"),
                     "reproducibility": result["reproducibility"],
                     "evidence": result["evidence"],
+                    "ppi_analysis": result.get("ppi_analysis"),
                 }
             )
 

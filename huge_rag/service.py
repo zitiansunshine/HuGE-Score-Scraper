@@ -9,7 +9,14 @@ from huge_rag.generation import (
     inline_citation_ids,
     linkify_inline_citations,
 )
-from huge_rag.models import AskRequest, AskResponse, EvidenceRecord, QueryType, ScoreRecord
+from huge_rag.models import (
+    AskRequest,
+    AskResponse,
+    EvidenceRecord,
+    PPIAnalysisResult,
+    QueryType,
+    ScoreRecord,
+)
 from huge_rag.retrieval import classify_query, parse_numeric_filters
 
 
@@ -27,6 +34,7 @@ class AnswerService:
         *,
         evidence_override: list[EvidenceRecord] | None = None,
         scores_override: list[ScoreRecord] | None = None,
+        ppi_analysis_override: PPIAnalysisResult | None = None,
     ) -> AskResponse:
         request_id = str(uuid4())
         query_type = classify_query(request.question)
@@ -75,6 +83,7 @@ class AnswerService:
             question=request.question,
             scores=scores,
             evidence=evidence,
+            ppi_analysis=ppi_analysis_override,
         )
         citations, invalid_ids = citations_for_ids(generated.citation_ids, scores, evidence)
         if invalid_ids:
@@ -105,6 +114,7 @@ class AnswerService:
             resolved_phenotypes=entities.phenotypes,
             scores=scores,
             evidence=evidence,
+            ppi_analysis=ppi_analysis_override,
             citations=citations,
             data_access_date=newest,
             warnings=list(dict.fromkeys(warnings)),
@@ -121,6 +131,20 @@ class AnswerService:
                 "retrieval_candidates": self.settings.retrieval_candidates,
                 "rerank_candidates": self.settings.rerank_candidates,
                 "evidence_limit": self.settings.evidence_limit,
+                "ppi_enabled": ppi_analysis_override is not None,
+                "ppi_orchestration": (
+                    "langchain-core" if ppi_analysis_override is not None else None
+                ),
+                "ppi_network_sha256": (
+                    ppi_analysis_override.enrichment.network_sha256
+                    if ppi_analysis_override is not None
+                    else None
+                ),
+                "ppi_confidence_threshold": (
+                    ppi_analysis_override.enrichment.confidence_threshold
+                    if ppi_analysis_override is not None
+                    else None
+                ),
                 "llm_usage": generated.usage,
             },
             request_id=request_id,

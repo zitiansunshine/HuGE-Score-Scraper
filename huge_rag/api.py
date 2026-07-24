@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
@@ -115,6 +116,19 @@ def create_app(
                 maximum=200,
                 include_cmdkp=True,
                 progress=progress,
+                ppi_network_path=(
+                    Path(payload.ppi_network_path)
+                    if payload.ppi_network_path is not None
+                    else None
+                ),
+                ppi_tissue=payload.ppi_tissue,
+                ppi_confidence_threshold=payload.ppi_confidence_threshold,
+                ppi_background_genes_path=(
+                    Path(payload.ppi_background_genes_path)
+                    if payload.ppi_background_genes_path is not None
+                    else None
+                ),
+                ppi_max_edges=payload.ppi_max_edges,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

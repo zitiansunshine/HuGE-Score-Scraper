@@ -6,10 +6,17 @@ import httpx
 from huge_rag.generation import (
     AnthropicMessagesClient,
     OpenAICompatibleClient,
+    build_context,
     citations_for_ids,
+    eligible_paper_evidence,
     linkify_inline_citations,
 )
-from huge_rag.models import EvidenceRecord, ScoreRecord
+from huge_rag.models import (
+    EvidenceRecord,
+    PPIAnalysisResult,
+    PPIEnrichmentResult,
+    ScoreRecord,
+)
 
 
 def test_citation_validation_rejects_unknown_ids():
@@ -84,6 +91,13 @@ def test_openai_compatible_generation_is_structured_and_tracks_usage():
         assert 'say: "No HuGE score is available."' in system_prompt
         assert "Compelling for score >=350" in system_prompt
         assert "No Evidence for <=1" in system_prompt
+        assert (
+            '"<GENE> was not evaluable in the background-filtered test."'
+            in system_prompt
+        )
+        assert "silently check the complete answer" in system_prompt
+        assert "Remove repetitive references" in system_prompt
+        assert "duplicate PMIDs, DOIs, or paper URLs" in system_prompt
         return httpx.Response(
             200,
             json={
@@ -184,3 +198,68 @@ def test_anthropic_default_allows_long_cited_analysis():
         assert client.max_tokens == 16_384
     finally:
         client.close()
+
+
+def test_context_marks_background_missing_gene_as_not_evaluable():
+    ppi_analysis = PPIAnalysisResult(
+        enrichment=PPIEnrichmentResult(
+            tissue="adipose",
+            network_path="/data/network.csv",
+            network_sha256="a" * 64,
+            confidence_threshold=0.17,
+            background_genes_path="/data/background.txt",
+            input_gene_count=1,
+            mapped_gene_count=0,
+            background_gene_count=10,
+            M=2,
+            K=1,
+            n=0,
+            k=0,
+            p_value=1.0,
+            fold_enrichment=float("nan"),
+        ),
+        background_unevaluable_genes=["SLC30A8"],
+    )
+
+    context = build_context([], [], ppi_analysis)
+
+    assert "BACKGROUND-UNEVALUABLE GENES:\nSLC30A8" in context
+
+
+def test_duplicate_papers_are_removed_before_prompt_and_citation_mapping():
+    now = datetime.now(UTC)
+    shared = {
+        "source_type": "pubmed",
+        "title": "One paper",
+        "text": "Evidence text",
+        "source_url": "https://pubmed.ncbi.nlm.nih.gov/123/",
+        "pmid": "123",
+        "doi": "10.1000/shared",
+        "paper_url": "https://doi.org/10.1000/shared",
+        "pubmed_url": "https://pubmed.ncbi.nlm.nih.gov/123/",
+        "citation_eligible": True,
+        "accessed_at": now,
+    }
+    evidence = [
+        EvidenceRecord(
+            chunk_id=1,
+            document_id=1,
+            source_id="pubmed:123:T2D",
+            **shared,
+        ),
+        EvidenceRecord(
+            chunk_id=2,
+            document_id=2,
+            source_id="pubmed:123:PPI",
+            evidence_type="ppi_literature",
+            **shared,
+        ),
+    ]
+
+    papers = eligible_paper_evidence(evidence)
+    citations, invalid = citations_for_ids(["E1", "E2"], [], evidence)
+
+    assert len(papers) == 1
+    assert [citation.citation_id for citation in citations] == ["E1"]
+    assert invalid == ["E2"]
+    assert build_context([], evidence).count("[E1]") == 1

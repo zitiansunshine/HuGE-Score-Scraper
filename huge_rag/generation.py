@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from huge_rag.models import Citation, EvidenceRecord, ScoreRecord
+from huge_rag.models import (
+    Citation,
+    EvidenceRecord,
+    PPIAnalysisResult,
+    ScoreRecord,
+)
 
 SYSTEM_PROMPT = """You are a research assistant for human genetics evidence.
 Use only the supplied score records and evidence passages.
@@ -39,6 +45,24 @@ Rules:
 25. The ordered HuGE categories are: Compelling for score >=350; Extreme for 100 to <350;
 Very Strong for 30 to <100; Strong for 10 to <30; Moderate for 3 to <10;
 Anecdotal for >1 to <3; and No Evidence for <=1.
+26. A HumanBase edge is a predicted tissue-specific functional interaction.
+27. Do not describe a HumanBase edge as a proven physical protein-protein interaction.
+28. Report the supplied tissue, confidence threshold, edge counts, fold enrichment, and p-value
+exactly as they appear in the PPI ANALYSIS. Do not recalculate these values.
+29. For each reported HumanBase edge, state whether the eligible papers support a direct physical
+interaction, a functional or regulatory relation, evidence in another tissue, conflicting
+evidence, or insufficient evidence.
+30. Cite every literature support decision with an eligible [E#] paper citation. If no eligible
+paper supports an edge, state that eligible paper evidence is insufficient.
+31. If a gene is listed under BACKGROUND-UNEVALUABLE GENES, say exactly:
+"<GENE> was not evaluable in the background-filtered test."
+32. Never describe a background-unevaluable gene as having no significant edge or no interaction.
+33. Before returning JSON, silently check the complete answer against every rule in this prompt.
+Revise the answer if any statement, citation, or warning does not follow a rule.
+34. Remove repetitive references before returning JSON. Do not cite the same paper more than once
+for the same claim, and do not treat duplicate PMIDs, DOIs, or paper URLs as separate evidence.
+35. Check that every cited identifier exists in the supplied context and that every substantive
+claim has the required citation. Refine the response before returning it.
 Return JSON with exactly: {"answer": string, "citation_ids": [string], "warnings": [string]}.
 """
 
@@ -81,10 +105,11 @@ class OpenAICompatibleClient:
         question: str,
         scores: list[ScoreRecord],
         evidence: list[EvidenceRecord],
+        ppi_analysis: PPIAnalysisResult | None = None,
     ) -> GeneratedAnswer:
         if not self.base_url or not self.model:
             raise ModelConfigurationError("LLM_BASE_URL and LLM_MODEL must be configured")
-        context = build_context(scores, evidence)
+        context = build_context(scores, evidence, ppi_analysis)
         response = self.client.post(
             f"{self.base_url}/chat/completions",
             headers={
@@ -141,12 +166,13 @@ class AnthropicMessagesClient:
         question: str,
         scores: list[ScoreRecord],
         evidence: list[EvidenceRecord],
+        ppi_analysis: PPIAnalysisResult | None = None,
     ) -> GeneratedAnswer:
         if not self.base_url or not self.model or not self.api_key:
             raise ModelConfigurationError(
                 "Anthropic requires LLM_BASE_URL, LLM_MODEL, and LLM_API_KEY"
             )
-        context = build_context(scores, evidence)
+        context = build_context(scores, evidence, ppi_analysis)
         response = self.client.post(
             f"{self.base_url}/messages",
             headers={
@@ -236,7 +262,11 @@ def _generated_answer(content: str, usage: dict[str, int]) -> GeneratedAnswer:
     )
 
 
-def build_context(scores: list[ScoreRecord], evidence: list[EvidenceRecord]) -> str:
+def build_context(
+    scores: list[ScoreRecord],
+    evidence: list[EvidenceRecord],
+    ppi_analysis: PPIAnalysisResult | None = None,
+) -> str:
     lines = ["SCORE RECORDS:"]
     for index, record in enumerate(scores, start=1):
         available = record.score is not None and record.status == "success"
@@ -257,12 +287,20 @@ def build_context(scores: list[ScoreRecord], evidence: list[EvidenceRecord]) -> 
         journal_preference = (
             "PREFERRED JOURNAL FAMILY" if item.journal_priority > 0 else "STANDARD JOURNAL"
         )
+        ppi_scope = ""
+        if item.evidence_type == "ppi_literature":
+            ppi_scope = (
+                f"; ppi_gene_a={item.metadata.get('gene_a', 'not supplied')}"
+                f"; ppi_gene_b={item.metadata.get('gene_b', 'not supplied')}"
+                f"; ppi_tissue={item.metadata.get('tissue', 'not supplied')}"
+            )
         lines.append(
             f"[E{index}] {publication_status}; {journal_preference}; title={item.title}; "
             f"journal={item.journal or 'not supplied'}; doi={item.doi or 'not supplied'}; "
             f"paper_url={item.paper_url}; pubmed_url={item.pubmed_url}; "
             f"gene={item.gene_symbol or 'unspecified'}; "
-            f"phenotype={item.phenotype_code or 'unspecified'}\n"
+            f"phenotype={item.phenotype_code or 'unspecified'}; "
+            f"evidence_type={item.evidence_type}{ppi_scope}\n"
             f"{item.text}"
         )
     if not papers:
@@ -277,6 +315,67 @@ def build_context(scores: list[ScoreRecord], evidence: list[EvidenceRecord]) -> 
         )
     if not portal_context:
         lines.append("No supplemental portal context was retrieved.")
+    lines.append("\nHUMANBASE PPI ANALYSIS:")
+    if ppi_analysis is None:
+        lines.append("PPI analysis was not requested.")
+    else:
+        result = ppi_analysis.enrichment
+        fold = (
+            f"{result.fold_enrichment:.12g}"
+            if math.isfinite(result.fold_enrichment)
+            else "NOT AVAILABLE"
+        )
+        p_value = (
+            f"{result.p_value:.12g}"
+            if math.isfinite(result.p_value)
+            else "NOT AVAILABLE"
+        )
+        lines.append(
+            f"tissue={result.tissue}; network_path={result.network_path}; "
+            f"network_sha256={result.network_sha256}; "
+            f"confidence_threshold={result.confidence_threshold}; "
+            f"background_genes_path={result.background_genes_path or 'all network genes'}"
+        )
+        lines.append(
+            f"input_gene_count={result.input_gene_count}; "
+            f"mapped_gene_count={result.mapped_gene_count}; "
+            f"background_gene_count={result.background_gene_count}; "
+            f"M={result.M}; K={result.K}; n={result.n}; k={result.k}; "
+            f"p_value={p_value}; fold_enrichment={fold}"
+        )
+        lines.append("TOP HUMANBASE EDGES SELECTED FOR LITERATURE RETRIEVAL:")
+        for edge in ppi_analysis.literature_edges:
+            lines.append(
+                f"gene_a={edge.gene_a}; gene_b={edge.gene_b}; "
+                f"confidence={edge.confidence}"
+            )
+        if not ppi_analysis.literature_edges:
+            lines.append("No input-gene edge passed the threshold.")
+        lines.append("BACKGROUND-UNEVALUABLE GENES:")
+        if ppi_analysis.background_unevaluable_genes:
+            lines.append(", ".join(ppi_analysis.background_unevaluable_genes))
+        else:
+            lines.append("None.")
+        lines.append("NETWORK-UNEVALUABLE GENES:")
+        if ppi_analysis.network_unevaluable_genes:
+            lines.append(", ".join(ppi_analysis.network_unevaluable_genes))
+        else:
+            lines.append("None.")
+        lines.append("NOTEBOOK GENE-EDGE RANKING:")
+        for row in ppi_analysis.gene_ranking:
+            lines.append(
+                f"rank={row.rank}; gene={row.gene}; "
+                f"significant_edge_count={row.significant_edge_count}"
+            )
+        lines.append("PAIR-LEVEL PUBMED SEARCHES:")
+        for query in ppi_analysis.literature_queries:
+            lines.append(
+                f"gene_a={query.gene_a}; gene_b={query.gene_b}; "
+                f"tissue={query.tissue}; eligible_paper_count={query.eligible_paper_count}; "
+                f"query={query.query}"
+            )
+        if not ppi_analysis.literature_queries:
+            lines.append("No pair-level PubMed search was run.")
     return "\n".join(lines)
 
 
@@ -315,11 +414,26 @@ def citations_for_ids(
 
 def eligible_paper_evidence(evidence: list[EvidenceRecord]) -> list[EvidenceRecord]:
     """Return records that can be cited as papers in a generated answer."""
-    return [
-        item
-        for item in evidence
-        if item.citation_eligible and item.paper_url and item.source_type == "pubmed"
-    ]
+    papers: list[EvidenceRecord] = []
+    seen: set[tuple[str, str]] = set()
+    for item in evidence:
+        if not (
+            item.citation_eligible
+            and item.paper_url
+            and item.source_type == "pubmed"
+        ):
+            continue
+        if item.pmid:
+            key = ("pmid", item.pmid.casefold())
+        elif item.doi:
+            key = ("doi", item.doi.casefold())
+        else:
+            key = ("url", item.paper_url.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        papers.append(item)
+    return papers
 
 
 def linkify_inline_citations(answer: str, citations: list[Citation]) -> str:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from itertools import product
@@ -18,6 +20,11 @@ from huge_rag.generation import ModelConfigurationError, create_generation_clien
 from huge_rag.indexing import DocumentIndexer
 from huge_rag.models import AskRequest, AskResponse, ScoreRecord, ScrapeResult, ScrapeStatus
 from huge_rag.normalization import normalize_gene, normalize_phenotype
+from huge_rag.ppi import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    LangChainPPILiteraturePipeline,
+    analyze_network,
+)
 from huge_rag.pubmed import PubMedClient
 from huge_rag.retrieval import EntityResolver, HybridRetriever
 from huge_rag.scraping import HuGEScraper
@@ -74,6 +81,51 @@ def run_end_to_end(
             ),
         ),
     ] = None,
+    ppi_network_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--ppi-network-path",
+            help=(
+                "Optional HumanBase tissue-network CSV/TSV file. "
+                "PPI literature analysis runs only when this is supplied."
+            ),
+        ),
+    ] = None,
+    ppi_tissue: Annotated[
+        str | None,
+        typer.Option(
+            "--ppi-tissue",
+            help="Tissue label for the supplied HumanBase network.",
+        ),
+    ] = None,
+    ppi_confidence_threshold: Annotated[
+        float,
+        typer.Option(
+            "--ppi-confidence-threshold",
+            min=0,
+            max=1,
+            help="HumanBase edge confidence threshold; the comparison is strictly greater.",
+        ),
+    ] = DEFAULT_CONFIDENCE_THRESHOLD,
+    ppi_background_genes_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--ppi-background-genes-path",
+            help=(
+                "Gene-list file for the enrichment background. "
+                "This is required with --ppi-network-path."
+            ),
+        ),
+    ] = None,
+    ppi_max_edges: Annotated[
+        int,
+        typer.Option(
+            "--ppi-max-edges",
+            min=1,
+            max=100,
+            help="Maximum number of top threshold-passing edges for literature retrieval.",
+        ),
+    ] = 20,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Return the complete result as JSON."),
@@ -84,6 +136,14 @@ def run_end_to_end(
         typer.echo(message, err=True)
 
     if score_only:
+        if (
+            ppi_network_path is not None
+            or ppi_tissue is not None
+            or ppi_background_genes_path is not None
+        ):
+            raise typer.BadParameter(
+                "PPI options cannot be used with --score-only"
+            )
         if score_input_dir is not None:
             raise typer.BadParameter("Use either --score-only or --scores-dir, not both")
         try:
@@ -125,6 +185,11 @@ def run_end_to_end(
             progress=progress,
             score_output_dir=score_output_dir,
             score_input_dir=score_input_dir,
+            ppi_network_path=ppi_network_path,
+            ppi_tissue=ppi_tissue,
+            ppi_confidence_threshold=ppi_confidence_threshold,
+            ppi_background_genes_path=ppi_background_genes_path,
+            ppi_max_edges=ppi_max_edges,
         )
     except Exception as exc:
         typer.echo(f"Pipeline failed: {exc}", err=True)
@@ -173,6 +238,11 @@ def _run_end_to_end(
     progress: Callable[[str], None],
     score_output_dir: Path = Path("data/score_files"),
     score_input_dir: Path | None = None,
+    ppi_network_path: Path | None = None,
+    ppi_tissue: str | None = None,
+    ppi_confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    ppi_background_genes_path: Path | None = None,
+    ppi_max_edges: int = 20,
 ) -> AskResponse:
     settings = get_settings()
     genes, traits, pairs = _expand_pairs(gene, trait)
@@ -185,6 +255,22 @@ def _run_end_to_end(
         f"Compare all HuGE scores and eligible paper evidence for genes {gene_text} "
         f"across traits {trait_text}. Analyze every gene–trait combination."
     )
+    if ppi_network_path is not None:
+        if not ppi_tissue or not ppi_tissue.strip():
+            raise ValueError("--ppi-tissue is required with --ppi-network-path")
+        if ppi_background_genes_path is None:
+            raise ValueError(
+                "--ppi-background-genes-path is required with --ppi-network-path "
+                "to match the notebook test"
+            )
+        question += (
+            f" Also analyze the supplied HumanBase {ppi_tissue.strip()} functional "
+            "interaction network and assess the selected edges against eligible papers."
+        )
+    elif ppi_tissue or ppi_background_genes_path is not None:
+        raise ValueError(
+            "--ppi-network-path is required when other PPI options are supplied"
+        )
     if len(question) > 2_000:
         raise ValueError("The combined gene and trait inputs are too long for one analysis")
     if not settings.llm_base_url or not settings.llm_model:
@@ -197,9 +283,12 @@ def _run_end_to_end(
     database = Database(settings.database_url)
     generator = None
     pipeline_warnings: list[str] = []
+    ppi_analysis = None
+    ppi_phenotype_code = None
+    total_steps = 7 if ppi_network_path is not None else 6
     database.open()
     try:
-        progress("1/6 Applying database migrations...")
+        progress(f"1/{total_steps} Applying database migrations...")
         migrations = Path(__file__).resolve().parents[1] / "migrations"
         database.migrate(migrations)
         for symbol in genes:
@@ -208,13 +297,15 @@ def _run_end_to_end(
             database.upsert_phenotype(phenotype, trait_labels[phenotype])
 
         if score_input_dir is None:
-            progress(f"2/6 Scraping all {len(pairs)} HuGE score combinations...")
+            progress(
+                f"2/{total_steps} Scraping all {len(pairs)} HuGE score combinations..."
+            )
             score_results = _scrape_and_store_scores(database, pairs, score_output_dir)
             progress(f"    Wrote legacy TSV score files to {score_output_dir}.")
             score_source = "scraping"
         else:
             progress(
-                f"2/6 Loading all {len(pairs)} HuGE score combinations from "
+                f"2/{total_steps} Loading all {len(pairs)} HuGE score combinations from "
                 f"{score_input_dir}..."
             )
             score_results = _load_and_store_score_files(database, pairs, score_input_dir)
@@ -232,7 +323,10 @@ def _run_end_to_end(
                     f"{result.error}"
                 )
 
-        progress(f"3/6 Retrieving PubMed papers for all {len(pairs)} combinations...")
+        progress(
+            f"3/{total_steps} Retrieving PubMed papers for all "
+            f"{len(pairs)} combinations..."
+        )
         pubmed_client = PubMedClient(
             email=settings.ncbi_email,
             api_key=settings.ncbi_api_key,
@@ -263,7 +357,10 @@ def _run_end_to_end(
             pubmed_client.close()
 
         if include_cmdkp:
-            progress("4/6 Retrieving supplemental CMDKP context for all genes and traits...")
+            progress(
+                f"4/{total_steps} Retrieving supplemental CMDKP context "
+                "for all genes and traits..."
+            )
             cmdkp_seen = 0
             for symbol in genes:
                 try:
@@ -280,9 +377,55 @@ def _run_end_to_end(
                     )
             progress(f"    Processed {cmdkp_seen} CMDKP gene–trait section records.")
         else:
-            progress("4/6 Skipping supplemental CMDKP context.")
+            progress(f"4/{total_steps} Skipping supplemental CMDKP context.")
 
-        progress("5/6 Creating or updating the MedCPT evidence index...")
+        if ppi_network_path is not None:
+            progress(
+                f"5/{total_steps} Analyzing the HumanBase network and retrieving "
+                "pair-level papers..."
+            )
+            ppi_analysis = analyze_network(
+                network_path=ppi_network_path,
+                input_genes=genes,
+                tissue=ppi_tissue or "",
+                confidence_threshold=ppi_confidence_threshold,
+                background_genes_path=ppi_background_genes_path,
+                max_edges=ppi_max_edges,
+            )
+            ppi_phenotype_code = _ppi_phenotype_code(ppi_analysis.enrichment.tissue)
+            database.upsert_phenotype(
+                ppi_phenotype_code,
+                f"{ppi_analysis.enrichment.tissue} PPI literature",
+            )
+            ppi_client = PubMedClient(
+                email=settings.ncbi_email,
+                api_key=settings.ncbi_api_key,
+            )
+            try:
+                bundle = LangChainPPILiteraturePipeline(ppi_client).collect(
+                    ppi_analysis,
+                    phenotype_code=ppi_phenotype_code,
+                    maximum_per_edge=min(maximum, 50),
+                )
+            finally:
+                ppi_client.close()
+            for document in bundle.documents:
+                database.upsert_document(document)
+            ppi_analysis = ppi_analysis.model_copy(
+                update={"literature_queries": bundle.queries}
+            )
+            pipeline_warnings.extend(bundle.warnings)
+            pipeline_warnings.extend(ppi_analysis.warnings)
+            progress(
+                f"    Found {ppi_analysis.enrichment.k} "
+                "threshold-passing input edges and processed "
+                f"{len(bundle.documents)} eligible paper records."
+            )
+
+        index_step = 6 if ppi_analysis is not None else 5
+        progress(
+            f"{index_step}/{total_steps} Creating or updating the MedCPT evidence index..."
+        )
         embedder = MedCPTEmbedder(
             query_model=settings.query_encoder,
             article_model=settings.article_encoder,
@@ -290,11 +433,20 @@ def _run_end_to_end(
             device=settings.embedding_device,
         )
         indexed_documents, indexed_chunks = DocumentIndexer(database, embedder).index_pending(
-            limit=max((maximum * len(pairs)) + 100, 500)
+            limit=max(
+                (maximum * len(pairs))
+                + (ppi_max_edges * min(maximum, 50) if ppi_analysis is not None else 0)
+                + 100,
+                500,
+            )
         )
         progress(f"    Indexed {indexed_documents} documents into {indexed_chunks} chunks.")
 
-        progress("6/6 Retrieving each combination and generating one cited analysis...")
+        retrieval_step = 7 if ppi_analysis is not None else 6
+        progress(
+            f"{retrieval_step}/{total_steps} Retrieving each combination and "
+            "generating one cited analysis..."
+        )
         retriever = HybridRetriever(
             database,
             embedder,
@@ -330,6 +482,34 @@ def _run_end_to_end(
                 if item.chunk_id not in seen_chunks:
                     seen_chunks.add(item.chunk_id)
                     combined_evidence.append(item)
+        if ppi_analysis is not None and ppi_phenotype_code is not None:
+            ppi_edges = ppi_analysis.literature_edges
+            for index, edge in enumerate(ppi_edges, start=1):
+                progress(
+                    f"    PPI literature retrieval {index}/{len(ppi_edges)}: "
+                    f"{edge.gene_a} / {edge.gene_b}"
+                )
+                ppi_question = (
+                    f"Does eligible paper evidence support a direct physical interaction "
+                    f"or a functional relation between {edge.gene_a} and {edge.gene_b} "
+                    f"in {ppi_analysis.enrichment.tissue}?"
+                )
+                try:
+                    edge_evidence = retriever.retrieve(
+                        ppi_question,
+                        genes=[edge.gene_a],
+                        phenotypes=[ppi_phenotype_code],
+                    )
+                except Exception as exc:
+                    edge_evidence = []
+                    pipeline_warnings.append(
+                        f"PPI literature retrieval failed for "
+                        f"{edge.gene_a}/{edge.gene_b}: {exc}"
+                    )
+                for item in edge_evidence:
+                    if item.chunk_id not in seen_chunks:
+                        seen_chunks.add(item.chunk_id)
+                        combined_evidence.append(item)
         generator = create_generation_client(
             provider=settings.llm_provider,
             base_url=settings.llm_base_url,
@@ -350,6 +530,7 @@ def _run_end_to_end(
             AskRequest(question=question),
             evidence_override=combined_evidence,
             scores_override=_score_records(score_results),
+            ppi_analysis_override=ppi_analysis,
         )
         return response.model_copy(
             update={
@@ -511,6 +692,11 @@ def _trait_labels(traits: list[str], trait_name: str | None) -> dict[str, str]:
     return dict(zip(traits, labels, strict=True))
 
 
+def _ppi_phenotype_code(tissue: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", tissue.strip()).strip("_")
+    return normalize_phenotype(f"PPI:{slug[:100] or 'tissue'}")
+
+
 def _format_run_response(response: AskResponse) -> str:
     lines = ["ANSWER", response.answer]
     lines.append("\nEXACT HUGE SCORES")
@@ -528,6 +714,38 @@ def _format_run_response(response: AskResponse) -> str:
                 )
     else:
         lines.append("- No matching HuGE score was retrieved.")
+    if response.ppi_analysis is not None:
+        result = response.ppi_analysis.enrichment
+        lines.append("\nHUMANBASE FUNCTIONAL INTERACTION ANALYSIS")
+        lines.extend(
+            [
+                f"- Tissue: {result.tissue}",
+                f"- Network: {result.network_path}",
+                f"- Confidence threshold: > {result.confidence_threshold}",
+                (
+                    "- Input edges above threshold: "
+                    f"{result.k}/{result.n}"
+                ),
+                (
+                    f"- Enrichment p-value: {result.p_value}"
+                    if math.isfinite(result.p_value)
+                    else "- Enrichment p-value: Not available"
+                ),
+                (
+                    f"- Fold enrichment: {result.fold_enrichment}"
+                    if math.isfinite(result.fold_enrichment)
+                    else "- Fold enrichment: Not available"
+                ),
+            ]
+        )
+        if response.ppi_analysis.literature_edges:
+            lines.append("- Top edges selected for literature retrieval:")
+            lines.extend(
+                f"  - {edge.gene_a} / {edge.gene_b}: {edge.confidence}"
+                for edge in response.ppi_analysis.literature_edges
+            )
+        else:
+            lines.append("- No input-gene edge passed the threshold.")
     lines.append("\nPAPER SOURCES")
     paper_citations = [citation for citation in response.citations if citation.paper_url]
     if paper_citations:

@@ -31,6 +31,31 @@ def build_pubmed_query(
     return f"({gene_terms}) AND ({phenotype_terms})"
 
 
+def build_ppi_pubmed_query(gene_a: str, gene_b: str, tissue: str) -> str:
+    """Build a paper query for a gene pair and its tissue context."""
+    gene_a_terms = " OR ".join(
+        f'"{term}"[Title/Abstract]' for term in normalized_terms(gene_a)
+    )
+    gene_b_terms = " OR ".join(
+        f'"{term}"[Title/Abstract]' for term in normalized_terms(gene_b)
+    )
+    interaction_terms = " OR ".join(
+        [
+            "interaction[Title/Abstract]",
+            "interacts[Title/Abstract]",
+            "binding[Title/Abstract]",
+            "complex[Title/Abstract]",
+            "regulates[Title/Abstract]",
+            "regulation[Title/Abstract]",
+        ]
+    )
+    tissue_term = f'"{tissue.strip()}"[Title/Abstract]'
+    return (
+        f"({gene_a_terms}) AND ({gene_b_terms}) AND "
+        f"(({interaction_terms}) OR {tissue_term})"
+    )
+
+
 class PubMedClient:
     def __init__(
         self,
@@ -103,6 +128,75 @@ class PubMedClient:
             )
         unique = {document.source_id: document for document in documents}
         return list(unique.values())
+
+    def search_and_fetch_interaction(
+        self,
+        *,
+        gene_a: str,
+        gene_b: str,
+        tissue: str,
+        phenotype_code: str,
+        maximum: int = 20,
+    ) -> tuple[list[DocumentRecord], str]:
+        query = build_ppi_pubmed_query(gene_a, gene_b, tissue)
+        common = {"tool": "huge-score-rag", "email": self.email}
+        if self.api_key:
+            common["api_key"] = self.api_key
+        search_response = self.client.get(
+            f"{NCBI_BASE_URL}/esearch.fcgi",
+            params={
+                **common,
+                "db": "pubmed",
+                "term": query,
+                "retmode": "json",
+                "retmax": min(max(maximum, 1), 10_000),
+                "sort": "relevance",
+            },
+        )
+        search_response.raise_for_status()
+        pmids = list(
+            dict.fromkeys(search_response.json()["esearchresult"].get("idlist", []))
+        )
+        if not pmids:
+            return [], query
+        documents: list[DocumentRecord] = []
+        for start in range(0, len(pmids), 200):
+            fetch_response = self.client.get(
+                f"{NCBI_BASE_URL}/efetch.fcgi",
+                params={
+                    **common,
+                    "db": "pubmed",
+                    "id": ",".join(pmids[start : start + 200]),
+                    "retmode": "xml",
+                },
+            )
+            fetch_response.raise_for_status()
+            parsed = parse_pubmed_xml(
+                fetch_response.text,
+                gene=gene_a,
+                phenotype_code=phenotype_code,
+                search_query=query,
+            )
+            for document in parsed:
+                documents.append(
+                    document.model_copy(
+                        update={
+                            "source_id": (
+                                f"pubmed-ppi:{document.pmid}:{gene_a}:"
+                                f"{gene_b}:{phenotype_code}"
+                            ),
+                            "evidence_type": "ppi_literature",
+                            "metadata": {
+                                **document.metadata,
+                                "gene_a": gene_a,
+                                "gene_b": gene_b,
+                                "tissue": tissue,
+                            },
+                        }
+                    )
+                )
+        unique = {document.source_id: document for document in documents}
+        return list(unique.values()), query
 
 
 def parse_pubmed_xml(

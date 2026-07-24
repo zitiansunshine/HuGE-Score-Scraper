@@ -379,7 +379,7 @@ class Database:
                    d.title, c.text, d.source_url, d.gene_symbol, d.phenotype_code,
                    d.evidence_type, d.pmid, d.doi, d.pmcid, d.journal,
                    d.publication_types, d.paper_url, d.pubmed_url, d.is_preprint,
-                   d.journal_priority, d.citation_eligible, d.accessed_at,
+                   d.journal_priority, d.citation_eligible, d.accessed_at, d.metadata,
                    ts_rank_cd(c.search_vector, websearch_to_tsquery('english', %s)) AS fused_score
             FROM document_chunk c JOIN document d ON d.id = c.document_id
             WHERE {where}
@@ -409,7 +409,7 @@ class Database:
                    d.title, c.text, d.source_url, d.gene_symbol, d.phenotype_code,
                    d.evidence_type, d.pmid, d.doi, d.pmcid, d.journal,
                    d.publication_types, d.paper_url, d.pubmed_url, d.is_preprint,
-                   d.journal_priority, d.citation_eligible, d.accessed_at,
+                   d.journal_priority, d.citation_eligible, d.accessed_at, d.metadata,
                    1 - (c.embedding <=> %s::vector) AS fused_score
             FROM document_chunk c JOIN document d ON d.id = c.document_id
             WHERE {where}

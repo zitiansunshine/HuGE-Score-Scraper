@@ -1,16 +1,12 @@
-# HuGE Score Scraper with Hybrid RAG and LLM Integration
+# Tissue-Specific PPI Analysis with Trait-Specific Human Genetic Evidence
 
-This is a Docker-based scraper for extracting **Human Genetic Evidence scores** from the
-[Common Metabolic Diseases Knowledge Portal (hugeamp.org)](https://hugeamp.org/).
+The platform connects tissue-specific HumanBase protein-protein interaction (PPI) networks with trait-specific Human Genetic Evidence scores (HuGE). A user can retrieve exact HuGE scores, test
+PPI enrichment, rank genes by threshold-passing network edges, and evaluate whether each selected interaction is supported by eligible papers. The user supplies the genes, traits, tissue, HumanBase
+network, background gene set, and confidence threshold.
 
-It is designed for **HPC workflows**, allowing users to run large-scale jobs and retrieve scores
-for **thousands of genes in parallel** using the provided sample `.sh` script.
+Deterministic code calculates score categories, edge counts, hypergeometric p-values, fold enrichment, and gene rankings.
 
-For each gene-trait pair, the output is a simple table with three columns:
-
-- `gene_name`
-- `trait`
-- `score`
+Hybrid retrieval-augmented generation (RAG) is used for evidence interpretation. It combines Cardiometabolic Disease Knowledge Portal (CMDKP) context with eligible PubMed papers. Local MedCPT models retrieve and rerank evidence for the gene-trait pairs and selected PPI edges. LangChain then retrieves literature evidence for the highest-ranked protein pairs that pass the user-defined confidence threshold. An Anthropic API or another OpenAI-compatible LLM endpoint then produces one cited research summary. The LLM does not calculate or change HuGE scores or PPI statistics.
 
 Pull the image with:
 
@@ -18,26 +14,18 @@ Pull the image with:
 docker pull zitiansunshine/huge-scraper:latest
 ```
 
-The project also supports an optional hybrid retrieval-augmented generation (RAG) workflow. This
-workflow combines exact HuGE scores with CMDKP context and eligible PubMed papers. Local MedCPT
-models retrieve and rerank evidence. An Anthropic API or another OpenAI-compatible LLM endpoint
-then produces a cited research summary.
-
-The original score-only Docker and HPC workflows remain supported. Users who need only HuGE scores
-do not need PubMed retrieval, MedCPT models, or an LLM API key. The full RAG workflow is available
-from the source in this repository and can be built locally with Docker Compose.
-
 > **Research use only.** This software is not intended for clinical diagnosis, treatment selection,
 > or other clinical decision support.
 
 ## Architecture
 
-- The Playwright scraper exports legacy TSV, JSONL, or optional Parquet observations.
+- The Playwright scraper exports TSV, JSONL, or optional Parquet observations.
 - PostgreSQL/pgvector stores score history, normalized entities, documents, chunks, and vectors.
 - `ncbi/MedCPT-Query-Encoder`, `ncbi/MedCPT-Article-Encoder`, and
   `ncbi/MedCPT-Cross-Encoder` run locally.
 - FastAPI exposes question, score, and evidence endpoints.
 - Streamlit provides the researcher-facing interface.
+- LangChain retrieves literature evidence for the highest-ranked protein pairs that pass the user-defined confidence threshold.
 - Generation supports the native Anthropic Messages API and OpenAI-compatible chat completions.
 
 ## Pipeline workflow
@@ -45,19 +33,22 @@ from the source in this repository and can be built locally with Docker Compose.
 The user supplies one or more comma-separated genes and one or more comma-separated traits. The
 pipeline evaluates every gene-trait combination.
 
-1. It retrieves all requested HuGE scores first and writes one legacy TSV score file per pair.
-2. In full mode, it retrieves eligible PubMed papers for each pair and supplemental CMDKP context.
-3. It uses local MedCPT models to embed, retrieve, and rerank the evidence.
-4. It sends the complete score table and selected paper evidence to the configured LLM.
-5. It returns one grounded analysis with exact scores, deterministic strength categories, detailed
-   paper links, access dates, warnings, and retrieval provenance.
+1. It retrieves all requested HuGE scores first and writes one TSV score file per pair.
+2. When a HumanBase network is supplied, deterministic code filters the background, tests PPI
+   enrichment, and ranks the input genes by threshold-passing edges.
+3. The RAG stage retrieves eligible PubMed papers for every gene-trait pair and selected PPI edge.
+   It also retrieves supplemental CMDKP context.
+4. Local MedCPT models embed, retrieve, and rerank the evidence.
+5. The configured LLM receives the fixed score table, fixed PPI results, and retrieved evidence.
+6. It returns one cited analysis with paper links, access dates, warnings, and retrieval provenance.
+   It distinguishes predicted functional interactions from proven physical protein binding.
 
 Use `--score-only` when only the HuGE scores and TSV files are required. Omit `--score-only` to run
 the complete retrieval-augmented generation workflow.
 
-## Backward-compatible scraper
+## Scraper interfaces
 
-The original interface is unchanged:
+Run a single gene-trait query:
 
 ```bash
 python scraper.py SLC30A8 T2D
@@ -75,8 +66,8 @@ python scraper.py \
 ```
 
 Parquet output is supported when `pandas` and `pyarrow` are installed. Extraction failures save
-HTML and screenshots under `diagnostics/`. The existing `sample_script_on_hpc.sh` resource, trait,
-and array-job parameters have not been changed.
+HTML and screenshots under `diagnostics/`. The `sample_script_on_hpc.sh` file provides resource,
+trait, and array-job parameters for HPC execution.
 
 ## Local setup
 
@@ -99,8 +90,10 @@ repository root:
 
 ```bash
 docker buildx build \
+  --pull \
+  --no-cache \
   --platform linux/amd64,linux/arm64 \
-  -t zitiansunshine/huge-scraper \
+  -t zitiansunshine/huge-scraper:latest \
   .
 ```
 
@@ -110,10 +103,29 @@ load the current platform into the Docker image store. Use `linux/arm64` on Appl
 
 ```bash
 docker buildx build \
+  --pull \
   --platform linux/arm64 \
-  -t zitiansunshine/huge-scraper \
+  -t zitiansunshine/huge-scraper:latest \
   --load \
   .
+```
+
+After local testing, publish both platforms as one Docker Hub image:
+
+```bash
+docker login
+
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t zitiansunshine/huge-scraper:latest \
+  --push \
+  .
+```
+
+Do not add `--load` to the multi-platform push command. Confirm the published platforms with:
+
+```bash
+docker buildx imagetools inspect zitiansunshine/huge-scraper:latest
 ```
 
 ### One-command workflow
@@ -138,7 +150,7 @@ docker compose run --rm pipeline "SLC30A8,PPARG" "T2D,BMI" --score-only
 ```
 
 The four combinations are `SLC30A8/T2D`, `SLC30A8/BMI`, `PPARG/T2D`, and `PPARG/BMI`.
-Each combination also produces a backward-compatible, one-line TSV file. The default files are:
+Each combination also produces a one-line TSV file. The default files are:
 
 ```text
 data/score_files/SLC30A8_T2D_gene.txt
@@ -147,13 +159,13 @@ data/score_files/PPARG_T2D_gene.txt
 data/score_files/PPARG_BMI_gene.txt
 ```
 
-A successful file contains `gene<TAB>trait<TAB>score`. A null, timed-out, or failed score keeps the
-legacy `ERROR:` value. The Docker volume makes these files available on the host. Both score-only
+A successful file contains `gene<TAB>trait<TAB>score`. A null, timed-out, or failed score uses an
+`ERROR:` value. The Docker volume makes these files available on the host. Both score-only
 and full RAG mode write them because score extraction always runs first. Use
 `--score-output-dir data/another_directory` to select another directory under the mounted `data/`
 folder.
 
-If the score files already exist, use `--scores-dir` to skip HuGE scraping and run the remaining
+If the score files are already available, use `--scores-dir` to skip HuGE scraping and run the remaining
 RAG stages:
 
 ```bash
@@ -167,7 +179,7 @@ This mode reads the same `<gene>_<trait>_gene.txt` files that the Docker scraper
 one file for every requested gene-trait combination before PubMed, CMDKP, MedCPT, and LLM
 analysis. It does not start Playwright or contact the HuGE calculator. An `ERROR:` value or a
 missing pair file becomes `NOT AVAILABLE`, and the LLM must report that no HuGE score is
-available. Keep the input directory under `data/` so the existing Docker Compose mount makes it
+available. Keep the input directory under `data/` so the Docker Compose data mount makes it
 available inside the container.
 
 To run the full RAG pipeline, omit `--score-only`:
@@ -182,6 +194,72 @@ For a full multi-pair analysis, omit `--score-only`:
 docker compose run --rm pipeline "SLC30A8,PPARG" "T2D,BMI"
 ```
 
+### HumanBase PPI enrichment analysis
+
+Place a HumanBase tissue-network CSV or TSV file under `data/`. The Docker Compose service mounts
+that directory at `/app/data`, so a host file at `./data/networks/adipose.csv` is supplied as
+`data/networks/adipose.csv`.
+
+The file can use the columns `protein1`, `protein2`, and `confidence`. The pipeline also accepts any
+header names when the first three columns contain the two gene symbols and confidence value.
+
+Run the score-first RAG pipeline and add the network inputs:
+
+```bash
+docker compose run --rm pipeline \
+  "PPARG,ADIPOQ" \
+  "BMI" \
+  --ppi-network-path data/networks/adipose.csv \
+  --ppi-tissue adipose \
+  --ppi-confidence-threshold 0.17 \
+  --ppi-background-genes-path data/networks/background_genes.txt
+```
+
+Files outside the repository can be mounted read-only. This complete example retrieves fresh
+scores for eight gene-trait combinations and runs the adipose HumanBase analysis:
+
+```bash
+docker compose run --rm \
+  -v "$HOME/Downloads/adipose_tissue_gene_symbol.csv:/app/data/adipose_tissue_gene_symbol.csv:ro" \
+  -v "$HOME/Downloads/RYSA_KOBS_allpeople_allcells_10%_NGLung_expressed_genes_allchr_shared_expressed_genes.txt:/app/data/background_genes.txt:ro" \
+  pipeline \
+  "SLC30A8,PPARG,ADIPOQ,ITIH5" \
+  "T2D,BMI" \
+  --ppi-network-path data/adipose_tissue_gene_symbol.csv \
+  --ppi-tissue adipose \
+  --ppi-confidence-threshold 0.17 \
+  --ppi-background-genes-path data/background_genes.txt
+```
+
+The command omits `--scores-dir`, so it retrieves every HuGE score again before the RAG and PPI
+stages.
+
+The threshold defaults to `0.17`. An edge passes only when its confidence is strictly greater than
+the threshold. Use `--ppi-max-edges 20` to control how many top passing edges receive pair-level
+PubMed retrieval. This cap does not change `k`, the complete passing-edge table, or the gene
+ranking.
+
+The background gene-list path is required. `M` is the number of network edges with both genes in
+the background. `K` is the number of those edges above the threshold. `n` is the number of
+background edges with both genes in the input set. `k` is the number of those input edges above
+the threshold. The p-value is
+`scipy.stats.hypergeom.sf(k - 1, M, K, n)`. Fold enrichment is `(k / n) / (K / M)`.
+The gene ranking includes every input gene, including genes with zero passing edges.
+
+The program calculates the edge counts, hypergeometric p-value, fold enrichment, and gene ranking
+with deterministic code. LangChain coordinates the pair-level paper searches. MedCPT retrieves and
+reranks those papers. The LLM interprets the supplied results but cannot change the statistics.
+HumanBase edges are predicted tissue-specific functional interactions. They are not treated as
+proof of direct physical protein binding.
+
+If an input gene is absent from the supplied background gene set, the program does not treat its
+zero edge count as a negative interaction result. It reports the actual gene symbol separately.
+For example:
+
+```text
+SLC30A8 was not evaluable in the background-filtered test.
+```
+
 The full workflow completes every score request first. It then performs PubMed ingestion and
 hybrid retrieval separately for every combination. Finally, it sends the complete score table and
 the deduplicated pair-level evidence to the LLM for one combined cited analysis.
@@ -192,13 +270,13 @@ no HuGE score is available. Missing scores do not receive an evidence-strength c
 
 Valid scores receive one deterministic category before they reach the LLM:
 
-- Compelling: score greater than or equal to 350
-- Extreme: score from 100 to less than 350
-- Very Strong: score from 30 to less than 100
-- Strong: score from 10 to less than 30
-- Moderate: score from 3 to less than 10
-- Anecdotal: score greater than 1 and less than 3
-- No Evidence: score less than or equal to 1
+- Compelling: `score ≥ 350`
+- Extreme: `100 ≤ score < 350`
+- Very Strong: `30 ≤ score < 100`
+- Strong: `10 ≤ score < 30`
+- Moderate: `3 ≤ score < 10`
+- Anecdotal: `1 < score < 3`
+- No Evidence: `score ≤ 1`
 
 The prompt requires the LLM to use the supplied category without recalculating it.
 
@@ -342,21 +420,6 @@ curl -X POST http://localhost:8000/api/v1/ask \
 
 Administrative commands are exposed through `huge-rag --help`. Refreshes are manual in v1.
 Indexing is incremental: unchanged source records are identified by stable IDs and content hashes.
-
-## Retrieval and grounding guarantees
-
-- Scores are only returned from the latest successful database observation for each pair.
-- The LLM never writes SQL and does not rank genes using embeddings.
-- Lexical and vector rankings are merged with reciprocal-rank fusion, reranked with MedCPT, and
-  capped at eight passages.
-- The prompt requires inline `[S#]` and `[E#]` citations and association-not-causation language.
-- The prompt requires answers and warnings to follow ASD-STE100 Simplified Technical English.
-- The prompt requires each substantive biological claim to cite an eligible paper record.
-- The API changes each valid inline paper marker into a direct DOI or PubMed Central paper link.
-- A generated answer is withheld when eligible papers were retrieved but the model did not cite
-  one inline.
-- Invalid model citation IDs and stale data generate warnings in the response.
-- Every answer includes source access time and model/retrieval configuration.
 
 ## Tests and evaluation
 

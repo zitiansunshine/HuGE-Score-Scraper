@@ -128,6 +128,7 @@ class EvidenceRecord(BaseModel):
     journal_priority: int = 0
     citation_eligible: bool = False
     accessed_at: datetime
+    metadata: dict[str, Any] = Field(default_factory=dict)
     lexical_rank: int | None = None
     vector_rank: int | None = None
     fused_score: float = 0.0
@@ -150,6 +151,75 @@ class AskRequest(BaseModel):
 class PipelineRequest(BaseModel):
     gene: str = Field(min_length=1, max_length=2_000)
     trait: str = Field(min_length=1, max_length=2_000)
+    ppi_network_path: str | None = Field(default=None, max_length=4_096)
+    ppi_tissue: str | None = Field(default=None, max_length=200)
+    ppi_confidence_threshold: float = Field(default=0.17, ge=0, le=1)
+    ppi_background_genes_path: str | None = Field(default=None, max_length=4_096)
+    ppi_max_edges: int = Field(default=20, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def validate_ppi_options(self) -> PipelineRequest:
+        if self.ppi_network_path and not self.ppi_tissue:
+            raise ValueError("ppi_tissue is required when ppi_network_path is supplied")
+        if self.ppi_network_path and not self.ppi_background_genes_path:
+            raise ValueError(
+                "ppi_background_genes_path is required when ppi_network_path is supplied"
+            )
+        if not self.ppi_network_path and (
+            self.ppi_tissue or self.ppi_background_genes_path
+        ):
+            raise ValueError(
+                "ppi_network_path is required when other PPI options are supplied"
+            )
+        return self
+
+
+class PPIEdgeRecord(BaseModel):
+    gene_a: str
+    gene_b: str
+    confidence: float
+
+
+class PPIGeneRanking(BaseModel):
+    rank: int = Field(ge=1)
+    gene: str
+    significant_edge_count: int = Field(ge=0)
+
+
+class PPIEnrichmentResult(BaseModel):
+    tissue: str
+    network_path: str
+    network_sha256: str
+    confidence_threshold: float = Field(ge=0, le=1)
+    background_genes_path: str
+    input_gene_count: int = Field(ge=0)
+    mapped_gene_count: int = Field(ge=0)
+    background_gene_count: int = Field(ge=0)
+    M: int = Field(ge=0)
+    K: int = Field(ge=0)
+    n: int = Field(ge=0)
+    k: int = Field(ge=0)
+    p_value: float
+    fold_enrichment: float
+
+
+class PPILiteratureQuery(BaseModel):
+    gene_a: str
+    gene_b: str
+    tissue: str
+    query: str
+    eligible_paper_count: int = Field(ge=0)
+
+
+class PPIAnalysisResult(BaseModel):
+    enrichment: PPIEnrichmentResult
+    significant_edges: list[PPIEdgeRecord] = Field(default_factory=list)
+    literature_edges: list[PPIEdgeRecord] = Field(default_factory=list)
+    gene_ranking: list[PPIGeneRanking] = Field(default_factory=list)
+    background_unevaluable_genes: list[str] = Field(default_factory=list)
+    network_unevaluable_genes: list[str] = Field(default_factory=list)
+    literature_queries: list[PPILiteratureQuery] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class Citation(BaseModel):
@@ -173,6 +243,7 @@ class AskResponse(BaseModel):
     resolved_phenotypes: list[str] = Field(default_factory=list)
     scores: list[ScoreRecord] = Field(default_factory=list)
     evidence: list[EvidenceRecord] = Field(default_factory=list)
+    ppi_analysis: PPIAnalysisResult | None = None
     citations: list[Citation] = Field(default_factory=list)
     data_access_date: datetime | None = None
     warnings: list[str] = Field(default_factory=list)
